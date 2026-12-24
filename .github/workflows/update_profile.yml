@@ -1,0 +1,139 @@
+name: Update Profile README
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update_profile
+  cancel-in-progress: true
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Nim
+        uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: "2.2.4"
+          parent-nim-install-directory: ${{ runner.temp }}
+
+      - name: Mint read-only GitHub App tokens for all installed accounts & orgs
+        id: app_tokens
+        env:
+          APP_ID: ${{ secrets.PROFILE_READ_APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.PROFILE_READ_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          b64url() { openssl base64 -e -A | tr '+/' '-_' | tr -d '='; }
+
+          now=$(date +%s)
+          header=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+          payload=$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' "$((now - 60))" "$((now + 540))" "$APP_ID" | b64url)
+
+          key_file=$(mktemp)
+          trap 'rm -f "$key_file"' EXIT
+          printf '%s\n' "$APP_PRIVATE_KEY" > "$key_file"
+          sig=$(printf '%s.%s' "$header" "$payload" | openssl dgst -sha256 -sign "$key_file" | b64url)
+          jwt="${header}.${payload}.${sig}"
+
+          tokens_file="$RUNNER_TEMP/app_tokens.json"
+          echo '{}' > "$tokens_file"
+
+          installations=$(curl -fsSL \
+            -H "Authorization: Bearer $jwt" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/app/installations?per_page=100")
+
+          for row in $(echo "$installations" | jq -r '.[] | @base64'); do
+            _jq() { echo "$row" | base64 -d | jq -r "$1"; }
+            inst_id=$(_jq '.id')
+            owner=$(_jq '.account.login')
+            tok=$(curl -fsSL -X POST \
+              -H "Authorization: Bearer $jwt" \
+              -H "Accept: application/vnd.github+json" \
+              -d '{"permissions":{"contents":"read","metadata":"read"}}' \
+              "https://api.github.com/app/installations/${inst_id}/access_tokens" | jq -r '.token')
+            echo "::add-mask::$tok"
+            jq --arg k "$owner" --arg v "$tok" '. + {($k): $v}' "$tokens_file" > "${tokens_file}.tmp"
+            mv "${tokens_file}.tmp" "$tokens_file"
+          done
+
+          echo "tokens_file=$tokens_file" >> "$GITHUB_OUTPUT"
+
+      - name: Run widget generators
+        env:
+          APP_TOKENS_FILE: ${{ steps.app_tokens.outputs.tokens_file }}
+          AUTHOR_MATCH: "wlft,wolfite"
+          EXCLUDE_LANGS: "javascript,css,scss,less,html,sql"
+          EXCLUDE_ORGS: ""
+          EXCLUDE_REPOS: ""
+        run: |
+          set -euo pipefail
+          mkdir -p bin widgets
+
+          # widget: lang_bars
+          nim c -d:release -o:bin/lang_bars generators/lang_bars/src/lang_bars.nim
+          ./bin/lang_bars \
+            --days=30 \
+            --top=5 \
+            --max_also=10 \
+            --min_pct=0.9 \
+            --icons_dir=icons \
+            --out_dir=assets \
+            --widget_out=widgets/lang_bars.md
+
+          rm -f "$APP_TOKENS_FILE"
+
+      - name: Render README.md from template
+        run: |
+          set -euo pipefail
+          nim c -d:release -o:bin/build_readme generators/build_readme.nim
+          ./bin/build_readme --template=README.tpl.md --widgets_dir=widgets --out=README.md
+
+      - name: Commit verified changes via GraphQL
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t changed_files < <(git status --porcelain -- README.md assets/ | awk '{print $2}')
+          if [ "${#changed_files[@]}" -eq 0 ]; then
+            echo "No profile changes to commit."
+            exit 0
+          fi
+
+          additions="[]"
+          for f in "${changed_files[@]}"; do
+            if [ -f "$f" ]; then
+              b64=$(base64 -w0 "$f")
+              additions=$(jq --arg p "$f" --arg c "$b64" '. + [{path: $p, contents: $c}]' <<< "$additions")
+            fi
+          done
+
+          head_oid=$(git rev-parse HEAD)
+          jq -n \
+            --arg repo "${GITHUB_REPOSITORY}" \
+            --arg branch "${GITHUB_REF_NAME}" \
+            --arg oid "$head_oid" \
+            --argjson additions "$additions" \
+            '{
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+              variables: {
+                input: {
+                  branch: { repositoryNameWithOwner: $repo, branchName: $branch },
+                  expectedHeadOid: $oid,
+                  message: { headline: "chore: update profile widgets" },
+                  fileChanges: { additions: $additions }
+                }
+              }
+            }' | curl -fsSL -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Content-Type: application/json" \
+              -d @- "https://api.github.com/graphql" | jq -e '.errors == null'
