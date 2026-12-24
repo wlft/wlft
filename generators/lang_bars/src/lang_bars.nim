@@ -54,7 +54,7 @@ const
   EXT_TO_LANG = {
     ".php": "PHP",
     ".ts": "TypeScript", ".tsx": "TypeScript", ".mts": "TypeScript", ".cts": "TypeScript",
-    ".js": "JavaScript", ".jsx": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript",
+    ".js": "TypeScript", ".jsx": "TypeScript", ".mjs": "TypeScript", ".cjs": "TypeScript",
     ".vue": "Vue",
     ".astro": "Astro",
     ".svelte": "Svelte",
@@ -153,7 +153,7 @@ proc parse_config(): Config =
     result.exclude_repos.incl(repo)
   let default_exclude_langs =
     if existsEnv("EXCLUDE_LANGS"): getEnv("EXCLUDE_LANGS")
-    else: "javascript,css,scss,less,html,sql"
+    else: "css,scss,less,html,sql"
   for lang in parse_csv_lower(default_exclude_langs):
     result.exclude_langs.incl(lang)
 
@@ -197,7 +197,7 @@ opts:
   --out-dir=dist                 output directory for langs_30d_{dark,light}.svg
   --app-tokens-file=PATH         JSON file mapping owner -> GitHub App installation token
   --from-json=PATH               render from precomputed {"added": {...}} JSON (skip git)
-  --exclude-langs=js,css,...     comma-separated languages to omit (default: javascript,css,scss,less,html,sql)
+  --exclude-langs=css,scss,...   comma-separated languages to omit (default: css,scss,less,html,sql)
   --exclude-orgs=a,b             comma-separated orgs to skip
   --exclude-repos=o/r,...        comma-separated repos to skip
   --no-name                      omit right-aligned language name inside hero bars

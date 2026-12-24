@@ -71,7 +71,7 @@ jobs:
         env:
           APP_TOKENS_FILE: ${{ steps.app_tokens.outputs.tokens_file }}
           AUTHOR_MATCH: "wlft,wolfite"
-          EXCLUDE_LANGS: "javascript,css,scss,less,html,sql"
+          EXCLUDE_LANGS: "css,scss,less,html,sql"
           EXCLUDE_ORGS: ""
           EXCLUDE_REPOS: ""
         run: |
