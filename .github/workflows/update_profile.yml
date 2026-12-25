@@ -19,10 +19,18 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Setup Nim
-        uses: jiro4989/setup-nim-action@v2
-        with:
-          nim-version: "2.2.4"
-          parent-nim-install-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          nim_dir="$RUNNER_TEMP/nim"
+          archive="$RUNNER_TEMP/nim.tar.xz"
+          mkdir -p "$nim_dir"
+          curl -fsSL --retry 3 \
+            -o "$archive" \
+            "https://github.com/nim-lang/nightlies/releases/download/latest-version-2-2/linux_x64.tar.xz"
+          tar -xJf "$archive" -C "$nim_dir" --strip-components=1
+          rm -f "$archive"
+          echo "$nim_dir/bin" >> "$GITHUB_PATH"
+          "$nim_dir/bin/nim" -v
 
       - name: Mint read-only GitHub App tokens for all installed accounts & orgs
         id: app_tokens
