@@ -334,6 +334,72 @@ proc run_git(args: seq[string], env: StringTableRef): tuple[output: string, rc: 
   p.close()
   (outp, rc)
 
+proc run_git_stdin(args: seq[string], env: StringTableRef, stdin_data: string): tuple[output: string, rc: int] =
+  let p = startProcess("git", args = args, env = env, options = {poUsePath})
+  if stdin_data.len > 0:
+    p.inputStream.write(stdin_data)
+  p.inputStream.close()
+  let outp = p.outputStream.readAll()
+  let rc = p.waitForExit()
+
+  p.close()
+  (outp, rc)
+
+proc resolve_numstat_path(raw: string): string =
+  if "=>" notin raw:
+    return raw
+
+  let lbrace = raw.find('{')
+  let rbrace = if lbrace >= 0: raw.find('}', lbrace) else: -1
+  if lbrace >= 0 and rbrace > lbrace:
+    let prefix = raw[0 ..< lbrace]
+    let inner = raw[lbrace + 1 ..< rbrace]
+    let suffix = raw[rbrace + 1 .. ^1]
+    let arrow = inner.find("=>")
+    if arrow >= 0:
+      let new_part = inner[arrow + 2 .. ^1].strip()
+      result = (prefix & new_part & suffix).replace("//", "/")
+      if result.startsWith("/"):
+        result = result[1 .. ^1]
+      return result
+
+  raw.split("=>")[^1].replace("}", "").strip()
+
+proc find_linguist_excluded(dir: string, env: StringTableRef, paths: seq[string]): HashSet[string] =
+  result = initHashSet[string]()
+  if paths.len == 0:
+    return
+
+  const CHUNK_SIZE = 200
+  var start_idx = 0
+  while start_idx < paths.len:
+    let stop_idx = min(start_idx + CHUNK_SIZE, paths.len)
+    var payload = ""
+    for i in start_idx ..< stop_idx:
+      payload.add(paths[i])
+      payload.add('\0')
+
+    let (outp, rc) = run_git_stdin(@[
+      "-C", dir, "check-attr",
+      "--source=HEAD",
+      "--stdin", "-z",
+      "linguist-generated",
+      "linguist-vendored",
+      "linguist-documentation",
+    ], env, payload)
+
+    if rc == 0 and outp.len > 0:
+      let parts = outp.split('\0')
+      var i = 0
+      while i + 2 < parts.len:
+        let p = parts[i]
+        let val = parts[i + 2].toLowerAscii()
+        if val == "set" or val == "true":
+          result.incl(p)
+        i += 3
+
+    start_idx = stop_idx
+
 proc scan_repo_loc(cfg: Config, repo: RepoTarget, tmp_base, since_iso, shallow_date: string): Table[string, int] =
   result = initTable[string, int]()
   let dir = tmp_base / repo.full_name.replace("/", "__")
@@ -360,7 +426,9 @@ proc scan_repo_loc(cfg: Config, repo: RepoTarget, tmp_base, since_iso, shallow_d
       if s.len > 0: shallow_shas.incl(s)
 
   let (log_out, log_rc) = run_git(@[
-    "-C", dir, "log",
+    "-C", dir,
+    "-c", "core.quotepath=false",
+    "log",
     "--since=" & since_iso,
     "--no-merges",
     "--numstat",
@@ -368,6 +436,10 @@ proc scan_repo_loc(cfg: Config, repo: RepoTarget, tmp_base, since_iso, shallow_d
   ], env)
   if log_rc != 0:
     return
+
+  var entries: seq[tuple[path: string, lang: string, added: int]] = @[]
+  var seen_paths = initHashSet[string]()
+  var unique_paths: seq[string] = @[]
 
   var keep = false
   for line in log_out.splitLines():
@@ -397,7 +469,7 @@ proc scan_repo_loc(cfg: Config, repo: RepoTarget, tmp_base, since_iso, shallow_d
     let cols = line.split('\t')
     if cols.len < 3: continue
     if cols[0] == "-" or cols[1] == "-": continue
-    var path = cols[2]
+    let path = resolve_numstat_path(cols[2])
     let path_low = path.toLowerAscii()
     var skip = false
     for sub in SKIP_SUBSTRS:
@@ -406,17 +478,24 @@ proc scan_repo_loc(cfg: Config, repo: RepoTarget, tmp_base, since_iso, shallow_d
         break
     if skip: continue
 
-    if "=>" in path:
-      path = path.split("=>")[^1].replace("}", "").strip()
     let (_, _, ext) = splitFile(path)
     let ext_low = ext.toLowerAscii()
     if ext_low in EXT_TO_LANG:
       let lang = EXT_TO_LANG[ext_low]
       try:
         let added = parseInt(cols[0])
-        result[lang] = result.getOrDefault(lang) + added
+        if added > 0:
+          entries.add((path: path, lang: lang, added: added))
+          if path notin seen_paths:
+            seen_paths.incl(path)
+            unique_paths.add(path)
       except ValueError:
         discard
+
+  let excluded = find_linguist_excluded(dir, env, unique_paths)
+  for entry in entries:
+    if entry.path notin excluded:
+      result[entry.lang] = result.getOrDefault(entry.lang) + entry.added
 
 proc extract_attr(tag, attr_name: string): string =
   let needle = attr_name & "=\""
